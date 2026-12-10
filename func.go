@@ -1301,14 +1301,18 @@ const (
 	asyncGenAwaitGenerator asyncGeneratorAwaitStage = iota
 	asyncGenAwaitReturnValue
 	asyncGenAwaitCompletion
+	asyncGenAwaitDelegateReturnValue
+	asyncGenAwaitDelegateResult
 )
 
 type asyncGeneratorObject struct {
 	baseObject
-	gen      generator
-	state    generatorState
-	queue    []*asyncGeneratorRequest
-	startErr Value
+	gen            generator
+	state          generatorState
+	queue          []*asyncGeneratorRequest
+	startErr       Value
+	delegated      *iteratorRecord
+	delegateResume bool
 
 	pendingKind resultType
 	pendingReq  *asyncGeneratorRequest
@@ -1372,6 +1376,14 @@ func (g *asyncGeneratorObject) resume() {
 		g.state = genStateExecuting
 		switch req.kind {
 		case asyncGeneratorNext:
+			if g.delegated != nil {
+				var v Value = _undefined
+				if g.delegateResume {
+					v = req.value
+				}
+				g.delegateNext(req, v)
+				continue
+			}
 			var arg Value
 			if prev == genStateSuspendedYieldRes {
 				arg = req.value
@@ -1379,9 +1391,18 @@ func (g *asyncGeneratorObject) resume() {
 			res, resType, ex := g.gen.next(arg)
 			g.step(req, res, resType, ex)
 		case asyncGeneratorThrow:
+			if g.delegated != nil {
+				g.delegateThrow(req)
+				continue
+			}
 			res, resType, ex := g.gen.nextThrow(req.value)
 			g.step(req, res, resType, ex)
 		case asyncGeneratorReturn:
+			if g.delegated != nil {
+				g.pendingReq, g.pendingKind, g.stage = req, resultNormal, asyncGenAwaitDelegateReturnValue
+				g.awaitValue(req.value)
+				continue
+			}
 			g.pendingReq, g.pendingKind, g.stage = req, resultNormal, asyncGenAwaitReturnValue
 			g.awaitValue(req.value)
 		}
@@ -1417,12 +1438,14 @@ func (g *asyncGeneratorObject) step(req *asyncGeneratorRequest, res Value, resTy
 	r := g.val.runtime
 	if ex != nil {
 		g.state = genStateCompleted
+		g.delegated = nil
 		req.promiseCap.reject(ex.val)
 		return
 	}
 	switch resType {
 	case resultNormal:
 		g.state = genStateCompleted
+		g.delegated = nil
 		req.promiseCap.resolve(r.createIterResultObject(res, true))
 	case resultAwait:
 		g.pendingReq, g.pendingKind, g.stage = req, resultAwait, asyncGenAwaitGenerator
@@ -1430,10 +1453,103 @@ func (g *asyncGeneratorObject) step(req *asyncGeneratorRequest, res Value, resTy
 	case resultYield, resultYieldRes:
 		g.pendingReq, g.pendingKind, g.stage = req, resType, asyncGenAwaitGenerator
 		g.awaitValue(res)
+	case resultYieldDelegate, resultYieldDelegateRes:
+		g.startDelegation(req, res, resType)
 	default:
 		g.state = genStateCompleted
 		req.promiseCap.reject(r.NewTypeError("Runtime bug: unexpected async generator result type: %v", resType))
 	}
+}
+
+func (g *asyncGeneratorObject) startDelegation(req *asyncGeneratorRequest, res Value, resType resultType) {
+	r := g.val.runtime
+	g.delegateResume = resType == resultYieldDelegateRes
+	var iter *iteratorRecord
+	ex := r.try(func() {
+		iter = r.getAsyncIterator(res)
+	})
+	if ex != nil {
+		g.delegated = nil
+		res, resType, ex := g.gen.nextThrow(ex)
+		g.step(req, res, resType, ex)
+		return
+	}
+	g.delegated = iter
+	g.delegateNext(req, _undefined)
+}
+
+func (g *asyncGeneratorObject) delegateNext(req *asyncGeneratorRequest, v Value) {
+	if g.delegated.next == nil {
+		err := g.val.runtime.NewTypeError("iterator.next is not a function")
+		g.delegated = nil
+		res, resType, ex := g.gen.nextThrow(err)
+		g.step(req, res, resType, ex)
+		return
+	}
+	g.stage = asyncGenAwaitDelegateResult
+	g.pendingReq = req
+	g.pendingKind = resultNormal
+	var p Value
+	if ex := g.val.runtime.try(func() {
+		p = g.delegated.next(FunctionCall{This: g.delegated.iterator, Arguments: []Value{v}})
+	}); ex != nil {
+		g.delegated = nil
+		res, resType, ex2 := g.gen.nextThrow(ex)
+		g.step(req, res, resType, ex2)
+		return
+	}
+	g.awaitValue(p)
+}
+
+func (g *asyncGeneratorObject) delegateThrow(req *asyncGeneratorRequest) {
+	method := toMethod(g.delegated.iterator.self.getStr("throw", nil))
+	if method == nil {
+		d := g.delegated
+		g.delegated = nil
+		d.returnIter()
+		err := g.val.runtime.NewTypeError("The iterator does not provide a 'throw' method")
+		res, resType, ex := g.gen.nextThrow(err)
+		g.step(req, res, resType, ex)
+		return
+	}
+	g.stage = asyncGenAwaitDelegateResult
+	g.pendingReq = req
+	g.pendingKind = resultNormal
+	var p Value
+	if ex := g.val.runtime.try(func() {
+		p = method(FunctionCall{This: g.delegated.iterator, Arguments: []Value{req.value}})
+	}); ex != nil {
+		g.delegated = nil
+		res, resType, ex2 := g.gen.nextThrow(ex)
+		g.step(req, res, resType, ex2)
+		return
+	}
+	g.awaitValue(p)
+}
+
+func (g *asyncGeneratorObject) delegateReturn(req *asyncGeneratorRequest) {
+	// Simplified return delegation: close the delegate, then run the outer
+	// generator's return path with the value the delegate returned.
+	method := toMethod(g.delegated.iterator.self.getStr("return", nil))
+	if method == nil {
+		g.delegated = nil
+		g.pendingReq, g.pendingKind, g.stage = req, resultNormal, asyncGenAwaitReturnValue
+		g.awaitValue(req.value)
+		return
+	}
+	g.stage = asyncGenAwaitDelegateResult
+	g.pendingReq = req
+	g.pendingKind = resultNormal
+	var p Value
+	if ex := g.val.runtime.try(func() {
+		p = method(FunctionCall{This: g.delegated.iterator, Arguments: []Value{req.value}})
+	}); ex != nil {
+		g.delegated = nil
+		res, resType, ex2 := g.gen.nextThrow(ex)
+		g.step(req, res, resType, ex2)
+		return
+	}
+	g.awaitValue(p)
 }
 
 func (g *asyncGeneratorObject) awaitValue(res Value) {
@@ -1476,11 +1592,62 @@ func (g *asyncGeneratorObject) resumeAwait(v Value, rejected bool) {
 		return
 	case asyncGenAwaitCompletion:
 		g.state = genStateCompleted
+		g.delegated = nil
 		if rejected {
 			req.promiseCap.reject(v)
 		} else {
 			req.promiseCap.resolve(g.val.runtime.createIterResultObject(v, true))
 		}
+		return
+	case asyncGenAwaitDelegateReturnValue:
+		if rejected {
+			g.delegated = nil
+			res, resType, ex := g.gen.nextThrow(v)
+			g.step(req, res, resType, ex)
+			return
+		}
+		req.value = v
+		g.delegateReturn(req)
+		return
+	case asyncGenAwaitDelegateResult:
+		if rejected {
+			g.delegated = nil
+			res, resType, ex := g.gen.nextThrow(v)
+			g.step(req, res, resType, ex)
+			return
+		}
+		r := g.val.runtime
+		var obj *Object
+		var done bool
+		var val Value
+		if ex := r.try(func() {
+			obj = r.toObject(v)
+			done = iteratorComplete(obj)
+			val = iteratorValue(obj)
+		}); ex != nil {
+			g.delegated = nil
+			res, resType, ex2 := g.gen.nextThrow(ex)
+			g.step(req, res, resType, ex2)
+			return
+		}
+		if done {
+			g.delegated = nil
+			if req.kind == asyncGeneratorReturn {
+				req.value = val
+				g.returnStep(req)
+				return
+			}
+			res, resType, ex := g.gen.next(val)
+			g.step(req, res, resType, ex)
+			return
+		}
+		if g.delegateResume {
+			g.state = genStateSuspendedYieldRes
+		} else {
+			g.state = genStateSuspendedYield
+		}
+		req.promiseCap.resolve(r.createIterResultObject(val, false))
+		g.resume()
 		return
 	}
 

@@ -2971,29 +2971,42 @@ func (r *Runtime) createAsyncFromSyncIterator(syncIter *iteratorRecord) *iterato
 		r.performPromiseThen(valueWrapper.self.(*Promise), onFulfilled, onRejected, pcap)
 	}
 
-	next := func(FunctionCall) Value {
+	next := func(call FunctionCall) Value {
 		pcap := r.newPromiseCapability(r.getPromise())
 		pcap.try(func() {
 			if syncIter.next == nil {
 				panic(r.NewTypeError("iterator.next is not a function"))
 			}
-			continuation(r.toObject(syncIter.next(FunctionCall{This: syncIter.iterator})), pcap, true)
+			continuation(r.toObject(syncIter.next(FunctionCall{This: syncIter.iterator, Arguments: call.Arguments})), pcap, true)
 		})
 		return pcap.promise
 	}
-	ret := func(FunctionCall) Value {
+	ret := func(call FunctionCall) Value {
 		pcap := r.newPromiseCapability(r.getPromise())
 		pcap.try(func() {
 			if method := toMethod(syncIter.iterator.self.getStr("return", nil)); method != nil {
-				continuation(r.toObject(method(FunctionCall{This: syncIter.iterator})), pcap, false)
+				continuation(r.toObject(method(FunctionCall{This: syncIter.iterator, Arguments: call.Arguments})), pcap, false)
 			} else {
 				pcap.resolve(r.createIterResultObject(_undefined, true))
 			}
 		})
 		return pcap.promise
 	}
+	thr := func(call FunctionCall) Value {
+		pcap := r.newPromiseCapability(r.getPromise())
+		pcap.try(func() {
+			method := toMethod(syncIter.iterator.self.getStr("throw", nil))
+			if method == nil {
+				_ = r.vm.try(syncIter.returnIter)
+				panic(r.NewTypeError("The iterator does not provide a 'throw' method"))
+			}
+			continuation(r.toObject(method(FunctionCall{This: syncIter.iterator, Arguments: call.Arguments})), pcap, false)
+		})
+		return pcap.promise
+	}
 	iter := r.NewObject()
 	iter.self._putProp("return", r.newNativeFunc(ret, "return", 0), true, false, true)
+	iter.self._putProp("throw", r.newNativeFunc(thr, "throw", 0), true, false, true)
 	return &iteratorRecord{iterator: iter, next: next}
 }
 
