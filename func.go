@@ -1269,3 +1269,305 @@ func (f *generatorMethodFuncObject) assertCallable() (func(FunctionCall) Value, 
 func (f *generatorMethodFuncObject) export(*objectExportCtx) interface{} {
 	return f.Call
 }
+
+type asyncGeneratorFuncObject struct {
+	baseJsFuncObject
+}
+
+type asyncGeneratorMethodFuncObject struct {
+	methodFuncObject
+}
+
+type asyncGeneratorRequestKind uint8
+
+const (
+	asyncGeneratorNext asyncGeneratorRequestKind = iota
+	asyncGeneratorThrow
+	asyncGeneratorReturn
+)
+
+type asyncGeneratorRequest struct {
+	kind       asyncGeneratorRequestKind
+	value      Value
+	promiseCap *promiseCapability
+}
+
+// asyncGeneratorObject is the ECMAScript async generator object: a suspended
+// generator plus an ordered queue of next/throw/return requests whose promises
+// settle as the generator yields, awaits or completes.
+type asyncGeneratorAwaitStage uint8
+
+const (
+	asyncGenAwaitGenerator asyncGeneratorAwaitStage = iota
+	asyncGenAwaitReturnValue
+	asyncGenAwaitCompletion
+)
+
+type asyncGeneratorObject struct {
+	baseObject
+	gen      generator
+	state    generatorState
+	queue    []*asyncGeneratorRequest
+	startErr Value
+
+	pendingKind resultType
+	pendingReq  *asyncGeneratorRequest
+	stage       asyncGeneratorAwaitStage
+}
+
+func (g *asyncGeneratorObject) init(vmCall func(*vm, int), nArgs int) {
+	g.baseObject.init()
+	vm := g.val.runtime.vm
+	g.gen.vm = vm
+
+	g.gen.enter()
+	vmCall(vm, nArgs)
+
+	_, _, ex := g.gen.step()
+
+	vm.popTryFrame()
+	if ex != nil {
+		panic(ex)
+	}
+	g.state = genStateSuspendedStart
+	vm.popCtx()
+}
+
+func (g *asyncGeneratorObject) enqueue(kind asyncGeneratorRequestKind, value Value) Value {
+	r := g.val.runtime
+	cap := r.newPromiseCapability(r.getPromise())
+	g.queue = append(g.queue, &asyncGeneratorRequest{kind: kind, value: value, promiseCap: cap})
+	g.resume()
+	return cap.promise
+}
+
+func (g *asyncGeneratorObject) settleCompleted(req *asyncGeneratorRequest) {
+	r := g.val.runtime
+	switch req.kind {
+	case asyncGeneratorNext:
+		req.promiseCap.resolve(r.createIterResultObject(_undefined, true))
+	case asyncGeneratorReturn:
+		req.promiseCap.resolve(r.createIterResultObject(req.value, true))
+	case asyncGeneratorThrow:
+		req.promiseCap.reject(req.value)
+	}
+}
+
+func (g *asyncGeneratorObject) resume() {
+	for len(g.queue) > 0 && g.state != genStateExecuting {
+		req := g.queue[0]
+		g.queue = g.queue[1:]
+
+		if g.state == genStateCompleted {
+			g.settleCompleted(req)
+			continue
+		}
+		if g.state == genStateSuspendedStart && req.kind != asyncGeneratorNext {
+			g.state = genStateCompleted
+			g.settleCompleted(req)
+			continue
+		}
+
+		prev := g.state
+		g.state = genStateExecuting
+		switch req.kind {
+		case asyncGeneratorNext:
+			var arg Value
+			if prev == genStateSuspendedYieldRes {
+				arg = req.value
+			}
+			res, resType, ex := g.gen.next(arg)
+			g.step(req, res, resType, ex)
+		case asyncGeneratorThrow:
+			res, resType, ex := g.gen.nextThrow(req.value)
+			g.step(req, res, resType, ex)
+		case asyncGeneratorReturn:
+			g.pendingReq, g.pendingKind, g.stage = req, resultNormal, asyncGenAwaitReturnValue
+			g.awaitValue(req.value)
+		}
+	}
+}
+
+func (g *asyncGeneratorObject) returnStep(req *asyncGeneratorRequest) {
+	g.gen.returning = req.value
+	g.state = genStateExecuting
+	ctx := g.gen.enterNext()
+	if !g.gen.enterNextFinallyFrame() {
+		vm := g.gen.vm
+		g.state = genStateCompleted
+		vm.popTryFrame()
+		ex := vm.restoreStacks(g.gen.iterStackLen, g.gen.refStackLen)
+		vm.callStack = vm.callStack[:len(vm.callStack)-1]
+		vm.sp = vm.sb - 1
+		vm.popCtx()
+		g.gen.returning = nil
+		if ex != nil {
+			req.promiseCap.reject(ex.val)
+		} else {
+			req.promiseCap.resolve(g.val.runtime.createIterResultObject(req.value, true))
+		}
+		return
+	}
+	defer g.gen.leaveNext(ctx)
+	res, resType, ex := g.gen.step()
+	g.step(req, res, resType, ex)
+}
+
+func (g *asyncGeneratorObject) step(req *asyncGeneratorRequest, res Value, resType resultType, ex *Exception) {
+	r := g.val.runtime
+	if ex != nil {
+		g.state = genStateCompleted
+		req.promiseCap.reject(ex.val)
+		return
+	}
+	switch resType {
+	case resultNormal:
+		g.state = genStateCompleted
+		req.promiseCap.resolve(r.createIterResultObject(res, true))
+	case resultAwait:
+		g.pendingReq, g.pendingKind, g.stage = req, resultAwait, asyncGenAwaitGenerator
+		g.awaitValue(res)
+	case resultYield, resultYieldRes:
+		g.pendingReq, g.pendingKind, g.stage = req, resType, asyncGenAwaitGenerator
+		g.awaitValue(res)
+	default:
+		g.state = genStateCompleted
+		req.promiseCap.reject(r.NewTypeError("Runtime bug: unexpected async generator result type: %v", resType))
+	}
+}
+
+func (g *asyncGeneratorObject) awaitValue(res Value) {
+	r := g.val.runtime
+	promise := r.promiseResolve(r.getPromise(), res)
+	promise.self.(*Promise).addReactions(&promiseReaction{
+		typ:     promiseReactionFulfill,
+		handler: &jobCallback{callback: g.onFulfilled},
+	}, &promiseReaction{
+		typ:     promiseReactionReject,
+		handler: &jobCallback{callback: g.onRejected},
+	})
+}
+
+func (g *asyncGeneratorObject) onFulfilled(call FunctionCall) Value {
+	g.resumeAwait(call.Argument(0), false)
+	return _undefined
+}
+
+func (g *asyncGeneratorObject) onRejected(call FunctionCall) Value {
+	g.resumeAwait(call.Argument(0), true)
+	return _undefined
+}
+
+func (g *asyncGeneratorObject) resumeAwait(v Value, rejected bool) {
+	req := g.pendingReq
+	stage := g.stage
+	kind := g.pendingKind
+	g.pendingReq, g.pendingKind, g.stage = nil, resultNormal, asyncGenAwaitGenerator
+
+	switch stage {
+	case asyncGenAwaitReturnValue:
+		if rejected {
+			res, resType, ex := g.gen.nextThrow(v)
+			g.step(req, res, resType, ex)
+			return
+		}
+		req.value = v
+		g.returnStep(req)
+		return
+	case asyncGenAwaitCompletion:
+		g.state = genStateCompleted
+		if rejected {
+			req.promiseCap.reject(v)
+		} else {
+			req.promiseCap.resolve(g.val.runtime.createIterResultObject(v, true))
+		}
+		return
+	}
+
+	if kind == resultAwait {
+		var res Value
+		var resType resultType
+		var ex *Exception
+		if rejected {
+			res, resType, ex = g.gen.nextThrow(v)
+		} else {
+			res, resType, ex = g.gen.next(v)
+		}
+		g.step(req, res, resType, ex)
+		return
+	}
+
+	if rejected {
+		res, resType, ex := g.gen.nextThrow(v)
+		g.step(req, res, resType, ex)
+		return
+	}
+
+	if kind == resultYieldRes {
+		g.state = genStateSuspendedYieldRes
+	} else {
+		g.state = genStateSuspendedYield
+	}
+	req.promiseCap.resolve(g.val.runtime.createIterResultObject(v, false))
+	g.resume()
+}
+
+func (f *baseJsFuncObject) asyncGeneratorCall(vmCall func(*vm, int), nArgs int) Value {
+	o := &Object{runtime: f.val.runtime}
+
+	genObj := &asyncGeneratorObject{
+		baseObject: baseObject{
+			class:      classObject,
+			val:        o,
+			extensible: true,
+		},
+	}
+	o.self = genObj
+	genObj.init(vmCall, nArgs)
+	genObj.prototype = o.runtime.getPrototypeFromCtor(f.val, nil, o.runtime.getAsyncGeneratorPrototype())
+	return o
+}
+
+func (f *baseJsFuncObject) asyncGeneratorVmCall(vmCall func(*vm, int), nArgs int) {
+	vm := f.val.runtime.vm
+	vm.push(f.asyncGeneratorCall(vmCall, nArgs))
+	vm.pc++
+}
+
+func (f *asyncGeneratorFuncObject) vmCall(_ *vm, nArgs int) {
+	f.asyncGeneratorVmCall(f.baseJsFuncObject.vmCall, nArgs)
+}
+
+func (f *asyncGeneratorFuncObject) Call(call FunctionCall) Value {
+	f.prepareForVmCall(call)
+	return f.asyncGeneratorCall(f.baseJsFuncObject.vmCall, len(call.Arguments))
+}
+
+func (f *asyncGeneratorFuncObject) assertCallable() (func(FunctionCall) Value, bool) {
+	return f.Call, true
+}
+
+func (f *asyncGeneratorFuncObject) export(*objectExportCtx) interface{} {
+	return f.Call
+}
+
+func (f *asyncGeneratorFuncObject) assertConstructor() func(args []Value, newTarget *Object) *Object {
+	return nil
+}
+
+func (f *asyncGeneratorMethodFuncObject) vmCall(_ *vm, nArgs int) {
+	f.asyncGeneratorVmCall(f.methodFuncObject.vmCall, nArgs)
+}
+
+func (f *asyncGeneratorMethodFuncObject) Call(call FunctionCall) Value {
+	f.prepareForVmCall(call)
+	return f.asyncGeneratorCall(f.methodFuncObject.vmCall, len(call.Arguments))
+}
+
+func (f *asyncGeneratorMethodFuncObject) assertCallable() (func(FunctionCall) Value, bool) {
+	return f.Call, true
+}
+
+func (f *asyncGeneratorMethodFuncObject) export(*objectExportCtx) interface{} {
+	return f.Call
+}
